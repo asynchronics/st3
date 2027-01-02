@@ -51,6 +51,8 @@ use crate::loom_exports::cell::UnsafeCell;
 use crate::loom_exports::{debug_or_loom_assert, debug_or_loom_assert_eq};
 use crate::{allocate_buffer, pack, unpack, StealError};
 
+type Slot<T> = UnsafeCell<MaybeUninit<T>>;
+
 /// A double-ended FIFO work-stealing queue.
 ///
 /// The general operation of the queue is based on tokio's worker queue, itself
@@ -118,6 +120,28 @@ impl<T> Queue<T> {
     unsafe fn write_at(&self, position: UnsignedShort, item: T) {
         let index = (position & self.mask) as usize;
         (*self.buffer).as_ref()[index].with_mut(|slot| slot.write(MaybeUninit::new(item)));
+    }
+
+    /// Returns up to two contiguous slices covering `count` ring slots starting
+    /// at `start_pos`.
+    ///
+    /// # Safety
+    ///
+    /// `count` must not exceed `self.capacity() as usize`.
+    #[inline]
+    unsafe fn segments(&self, start_pos: UnsignedShort, count: usize) -> (&[Slot<T>], &[Slot<T>]) {
+        let capacity = self.capacity() as usize;
+        debug_or_loom_assert!(count <= capacity);
+        debug_or_loom_assert_eq!(capacity, self.buffer.len());
+
+        let start = (start_pos & self.mask) as usize;
+        let first_len = count.min(capacity - start);
+        let second_len = count - first_len;
+
+        (
+            self.buffer.get_unchecked(start..start + first_len),
+            self.buffer.get_unchecked(..second_len),
+        )
     }
 
     /// Attempt to book `N` items for stealing where `N` is specified by a
@@ -363,17 +387,25 @@ impl<T> Worker<T> {
     /// excess.
     pub fn extend<I: IntoIterator<Item = T>>(&self, iter: I) {
         let stealer_head = unpack(self.queue.heads.load(Acquire)).1;
-        let mut tail = self.queue.tail.load(Relaxed);
+        let tail = self.queue.tail.load(Relaxed);
 
-        let max_tail = stealer_head.wrapping_add(self.queue.capacity());
-        for item in iter {
-            // Check whether the buffer is full.
-            if tail == max_tail {
-                break;
+        let free_capacity = (self.queue.capacity() - tail.wrapping_sub(stealer_head)) as usize;
+        // Safety: `free_capacity <= self.queue.capacity()`, and all slots in
+        // `[tail, tail + free_capacity)` are unoccupied and cannot be read
+        // until `tail` is updated with Release ordering below.
+        let (first, second) = unsafe { self.queue.segments(tail, free_capacity) };
+        let mut iter = iter.into_iter();
+        let mut written = 0usize;
+
+        for (slot, item) in first.iter().zip(&mut iter) {
+            slot.with_mut(|s| unsafe { s.write(MaybeUninit::new(item)) });
+            written += 1;
+        }
+        if written == first.len() {
+            for (slot, item) in second.iter().zip(iter) {
+                slot.with_mut(|s| unsafe { s.write(MaybeUninit::new(item)) });
+                written += 1;
             }
-            // Store the item.
-            unsafe { self.queue.write_at(tail, item) };
-            tail = tail.wrapping_add(1);
         }
 
         // Make the items visible by incrementing the push count.
@@ -381,7 +413,11 @@ impl<T> Worker<T> {
         // Ordering: the Release ordering ensures that the subsequent
         // acquisition of this atomic by a stealer will make the previous write
         // visible.
-        self.queue.tail.store(tail, Release);
+        if written > 0 {
+            self.queue
+                .tail
+                .store(tail.wrapping_add(written as UnsignedShort), Release);
+        }
     }
 
     /// Attempts to pop one item from the head of the queue.
@@ -389,22 +425,25 @@ impl<T> Worker<T> {
     /// This returns None if the queue is empty.
     pub fn pop(&self) -> Option<T> {
         let mut heads = self.queue.heads.load(Acquire);
+        let tail = self.queue.tail.load(Relaxed);
 
         let prev_worker_head = loop {
             let (worker_head, stealer_head) = unpack(heads);
-            let tail = self.queue.tail.load(Relaxed);
 
             // Check if the queue is empty.
             if tail == worker_head {
                 return None;
             }
 
-            // Move the worker head. The weird cast from `bool` to
-            // `UnsignedShort` is to steer the compiler towards branchless code.
-            let next_heads = pack(
-                worker_head.wrapping_add(1),
-                stealer_head.wrapping_add((stealer_head == worker_head) as UnsignedShort),
-            );
+            // Move the worker head, and advance the stealer head alongside it
+            // when no stealing operation is ongoing.
+            let next_worker_head = worker_head.wrapping_add(1);
+            let next_stealer_head = if stealer_head == worker_head {
+                next_worker_head
+            } else {
+                stealer_head
+            };
+            let next_heads = pack(next_worker_head, next_stealer_head);
 
             // Attempt to book the items.
             let res = self
@@ -477,6 +516,33 @@ pub struct Drain<'a, T> {
     to_head: UnsignedShort,
 }
 
+impl<'a, T> Drain<'a, T> {
+    #[inline]
+    fn release_head(&mut self) {
+        // Signal that the stealing operation has completed.
+        let mut heads = self.queue.heads.load(Relaxed);
+        loop {
+            let (worker_head, stealer_head) = unpack(heads);
+
+            debug_or_loom_assert_eq!(stealer_head, self.from_head);
+
+            let res = self.queue.heads.compare_exchange_weak(
+                heads,
+                pack(worker_head, worker_head),
+                AcqRel,
+                Acquire,
+            );
+
+            match res {
+                Ok(_) => break,
+                Err(h) => {
+                    heads = h;
+                }
+            }
+        }
+    }
+}
+
 impl<'a, T> Iterator for Drain<'a, T> {
     type Item = T;
 
@@ -493,30 +559,42 @@ impl<'a, T> Iterator for Drain<'a, T> {
         // is yielded so the heads must be updated immediately when yielding the
         // last item.
         if self.head == self.to_head {
-            // Signal that the stealing operation has completed.
-            let mut heads = self.queue.heads.load(Relaxed);
-            loop {
-                let (worker_head, stealer_head) = unpack(heads);
-
-                debug_or_loom_assert_eq!(stealer_head, self.from_head);
-
-                let res = self.queue.heads.compare_exchange_weak(
-                    heads,
-                    pack(worker_head, worker_head),
-                    AcqRel,
-                    Acquire,
-                );
-
-                match res {
-                    Ok(_) => break,
-                    Err(h) => {
-                        heads = h;
-                    }
-                }
-            }
+            self.release_head();
         }
 
         item
+    }
+
+    fn fold<B, F>(mut self, mut accum: B, mut f: F) -> B
+    where
+        F: FnMut(B, Self::Item) -> B,
+    {
+        let count = self.to_head.wrapping_sub(self.head) as usize;
+        if count == 0 {
+            return accum;
+        }
+
+        let body_count = count - 1;
+        // Safety: `body_count < count <= capacity`, and all slots in
+        // `[self.head, self.to_head)` are exclusively booked for this `Drain`.
+        let (first, second) = unsafe { self.queue.segments(self.head, body_count) };
+
+        for slot in first {
+            let item = unsafe { slot.with(|s| s.read().assume_init()) };
+            self.head = self.head.wrapping_add(1);
+            accum = f(accum, item);
+        }
+        for slot in second {
+            let item = unsafe { slot.with(|s| s.read().assume_init()) };
+            self.head = self.head.wrapping_add(1);
+            accum = f(accum, item);
+        }
+
+        let last_item = unsafe { self.queue.read_at(self.head) };
+        self.head = self.to_head;
+        self.release_head();
+
+        f(accum, last_item)
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
@@ -532,9 +610,24 @@ impl<'a, T> FusedIterator for Drain<'a, T> {}
 
 impl<'a, T> Drop for Drain<'a, T> {
     fn drop(&mut self) {
-        // Drop all items and make sure the head is updated so that subsequent
-        // stealing operations can succeed.
-        for _item in self {}
+        let count = self.to_head.wrapping_sub(self.head) as usize;
+        if count == 0 {
+            return;
+        }
+
+        if core::mem::needs_drop::<T>() {
+            // Safety: `count <= capacity` and all slots in `[self.head, self.to_head)`
+            // are exclusively booked for this `Drain`.
+            let (first, second) = unsafe { self.queue.segments(self.head, count) };
+            for slot in first.iter().chain(second.iter()) {
+                self.head = self.head.wrapping_add(1);
+                drop(unsafe { slot.with(|s| s.read().assume_init()) });
+            }
+        } else {
+            self.head = self.to_head;
+        }
+
+        self.release_head();
     }
 }
 
